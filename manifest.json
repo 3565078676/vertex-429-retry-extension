@@ -1,0 +1,12 @@
+{
+  "display_name": "Vertex 429 Auto Retry",
+  "loading_order": 100,
+  "requires": [],
+  "optional": [],
+  "js": "index.js",
+  "css": "",
+  "author": "hua's assistant",
+  "version": "1.0.0",
+  "homePage": "",
+  "auto_update": false
+}
