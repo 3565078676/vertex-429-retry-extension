@@ -1,12 +1,19 @@
 // ================================
-// Vertex 429 Auto Retry — 自定义版 429 自动重试扩展
+// Vertex 429 Auto Retry — 自定义版 429 自动重试扩展 v1.1
 //
-// 原理：挂钩全局 fetch，拦截匹配条件的请求；遇到 HTTP 429 时按退避策略
-// 自动等待并重发，直到成功、遇到其他非 429 状态码、或达到最大重试次数，
-// 把最终结果透明地交还给调用方（不会把中间的 429 暴露给 UI）。
+// v1.1 修复：TauriTavern 在开启流式传输时，后端经常先返回 HTTP 200
+// (Content-Type: text/event-stream)，再把上游 Vertex AI 的 429 限流错误
+// 包在 SSE 数据流内容里发回来，最后由前端的 tryParseStreamingError 解析
+// 弹窗报错。v1.0 只判断了外层 response.status === 429，检测不到这种“壳是
+// 200、内容是 429”的情况，导致没有触发重试。
 //
-// 设置持久化走 localStorage，不依赖 SillyTavern/TauriTavern 内部的
-// extension_settings API，尽量减少因宿主实现差异导致失效的风险。
+// 这一版除了保留对直接 429 状态码的判断，还会在拿到响应后，用
+// response.clone() 复制一份响应体，窥探前面一小段内容（不影响原始响应体
+// 的可读性/可流式性），用正则匹配常见的限流/配额耗尽报错特征：
+//   - "code":429 / "status":"RESOURCE_EXHAUSTED" / RESOURCE_EXHAUSTED
+//   - 429 Too Many Requests
+// 命中其一，就视为限流，按同样的退避策略重试；没命中就原样把未被消费过
+// 的原始响应对象交还给调用方，保证真正的流式渲染不受影响。
 // ================================
 (function () {
     "use strict";
@@ -17,8 +24,10 @@
         baseDelayMs: 2000,
         maxDelayMs: 30000,
         maxRetries: 8,
-        urlFilter: "", // 空字符串 = 不过滤，拦截所有 POST 请求；可填正则片段，比如 "aiplatform|generate"
+        urlFilter: "", // 空字符串 = 不过滤，拦截所有 POST 请求；可填正则片段，比如 "chat-completions/generate"
     };
+    const PEEK_BYTE_LIMIT = 8192; // 探测响应体/流内容时最多读取的字节数，避免整段缓冲
+    const ERROR_PATTERN = /"code"\s*:\s*429|RESOURCE_EXHAUSTED|"status"\s*:\s*"RESOURCE_EXHAUSTED"|429\s*Too\s*Many\s*Requests/i;
 
     function loadSettings() {
         try {
@@ -57,7 +66,7 @@
     function shouldIntercept(url, init) {
         if (!settings.enabled) return false;
         const method = (init && init.method ? init.method : "GET").toUpperCase();
-        if (method !== "POST") return false; // 生成类请求基本都是 POST，GET 不拦截，降低误伤
+        if (method !== "POST") return false;
         if (!settings.urlFilter) return true;
         try {
             const pattern = new RegExp(settings.urlFilter, "i");
@@ -87,6 +96,55 @@
         return new Promise((resolve) => setTimeout(resolve, ms));
     }
 
+    // 探测响应体/流内容的前一小段，判断里面是否藏着 429/限流报错。
+    // 用 response.clone() 复制一份用于探测，绝不触碰/消费原始 response 的 body，
+    // 这样调用方拿到的原始 response 依然是完整可读、可流式渲染的。
+    async function peekForRateLimitSignature(response) {
+        const contentType = (response.headers && response.headers.get && response.headers.get("content-type")) || "";
+        const isTextLike =
+            contentType.includes("json") ||
+            contentType.includes("event-stream") ||
+            contentType.includes("text");
+        if (!isTextLike || !response.body) return false;
+
+        let probe;
+        try {
+            probe = response.clone();
+        } catch (error) {
+            // 某些情况下 body 已被锁定导致 clone 失败，放弃探测，按未命中处理
+            console.warn("[vertex429retry] response.clone() 失败，跳过内容探测：", error);
+            return false;
+        }
+
+        const reader = probe.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
+        let bytesRead = 0;
+        let matched = false;
+        try {
+            while (bytesRead < PEEK_BYTE_LIMIT) {
+                const { value, done } = await reader.read();
+                if (done) break;
+                bytesRead += value.byteLength;
+                buffer += decoder.decode(value, { stream: true });
+                if (ERROR_PATTERN.test(buffer)) {
+                    matched = true;
+                    break;
+                }
+            }
+        } catch (error) {
+            // 探测过程中的读取异常不影响主流程，按未命中处理
+            console.warn("[vertex429retry] 探测响应内容时出错：", error);
+        } finally {
+            try {
+                reader.cancel();
+            } catch (error) {
+                // 忽略
+            }
+        }
+        return matched;
+    }
+
     const originalFetch = window.fetch.bind(window);
 
     window.fetch = async function patchedFetch(input, init) {
@@ -98,41 +156,34 @@
         }
 
         let attempt = 0;
-        // 请求体可能是一次性流（比如 ReadableStream），为了能重试，优先尝试在
-        // 第一次就把 body 规整为可重复使用的形式（字符串/Blob 均可重复发送）。
-        let safeInit = init;
-        if (init && init.body && typeof init.body !== "string" && !(init.body instanceof Blob)) {
-            try {
-                // 对 FormData/URLSearchParams 等不做转换，原样透传（通常可重复使用）
-                safeInit = init;
-            } catch (error) {
-                safeInit = init;
-            }
-        }
 
         while (true) {
             let response;
             try {
-                response = await originalFetch(input, safeInit);
+                response = await originalFetch(input, init);
             } catch (networkError) {
                 // 网络层面的异常（断网、DNS、TLS 握手失败等）不属于本扩展处理范围，
                 // 直接向上抛出，避免掩盖真实的网络问题。
                 throw networkError;
             }
 
-            if (response.status !== 429) {
+            const isDirect429 = response.status === 429;
+            const isEmbedded429 = !isDirect429 && (await peekForRateLimitSignature(response));
+            const isRateLimited = isDirect429 || isEmbedded429;
+
+            if (!isRateLimited) {
                 if (attempt > 0) {
                     notify(`重试 ${attempt} 次后已恢复正常。`, "success");
                 }
-                return response;
+                return response; // 原始、未被消费过的 response，流式渲染不受影响
             }
 
             if (attempt >= settings.maxRetries) {
-                notify(`已重试 ${attempt} 次仍为 429，达到上限，停止重试。`, "error");
+                notify(`已重试 ${attempt} 次仍为限流，达到上限，停止重试。`, "error");
                 return response;
             }
 
-            const retryAfterMs = parseRetryAfter(response);
+            const retryAfterMs = isDirect429 ? parseRetryAfter(response) : null;
             const backoffMs = Math.min(
                 settings.baseDelayMs * Math.pow(2, attempt),
                 settings.maxDelayMs,
@@ -140,10 +191,13 @@
             const delayMs = retryAfterMs != null ? retryAfterMs : backoffMs;
 
             attempt += 1;
-            notify(`遇到 429，第 ${attempt} 次重试，等待 ${(delayMs / 1000).toFixed(1)} 秒…`, "warning");
+            const reason = isDirect429 ? "HTTP 429" : "流/响应体内嵌 429";
+            notify(`遇到限流(${reason})，第 ${attempt} 次重试，等待 ${(delayMs / 1000).toFixed(1)} 秒…`, "warning");
 
             try {
-                await response.text(); // 耗尽这次失败响应的 body，避免连接悬挂
+                if (response.body && !response.bodyUsed) {
+                    await response.body.cancel();
+                }
             } catch (error) {
                 // 忽略
             }
@@ -166,7 +220,7 @@
         panel.className = "inline-drawer";
         panel.innerHTML = `
             <div class="inline-drawer-toggle inline-drawer-header">
-                <b>Vertex 429 自动重试</b>
+                <b>Vertex 429 自动重试 (v1.1)</b>
                 <div class="inline-drawer-icon fa-solid fa-circle-chevron-down"></div>
             </div>
             <div class="inline-drawer-content" style="padding:8px;">
@@ -187,12 +241,13 @@
                     <input type="number" id="v429_maxretries" value="${settings.maxRetries}" min="1" step="1" style="width:100%;"/>
                 </label>
                 <label style="display:block;margin-top:6px;">
-                    URL 过滤正则(留空=拦截所有 POST 请求)
-                    <input type="text" id="v429_urlfilter" value="${settings.urlFilter}" placeholder="例如 aiplatform|generate" style="width:100%;"/>
+                    URL 过滤正则(留空=拦截所有 POST 请求；建议可填 chat-completions/generate)
+                    <input type="text" id="v429_urlfilter" value="${settings.urlFilter}" placeholder="例如 chat-completions/generate" style="width:100%;"/>
                 </label>
                 <button id="v429_save" class="menu_button" style="margin-top:8px;">保存设置</button>
                 <div style="font-size:11px;opacity:0.7;margin-top:6px;">
-                    默认拦截所有 POST 请求（不限定路径），判断条件只看响应状态码是否为 429。
+                    v1.1：除了外层 HTTP 429，还会探测响应体/SSE 流前 8KB 内容里是否包含
+                    RESOURCE_EXHAUSTED / "code":429 等限流特征，命中同样触发重试。
                 </div>
             </div>
         `;
@@ -213,12 +268,16 @@
 
     function init() {
         buildSettingsPanel();
-        console.log("[vertex429retry] 扩展已加载，当前设置：", settings);
+        console.log("[vertex429retry] 扩展已加载(v1.1，含流内容探测)，当前设置：", settings);
     }
 
     if (document.readyState === "complete" || document.readyState === "interactive") {
         setTimeout(init, 500);
     } else {
+        document.addEventListener("DOMContentLoaded", () => setTimeout(init, 500));
+    }
+})();
+
         document.addEventListener("DOMContentLoaded", () => setTimeout(init, 500));
     }
 })();
