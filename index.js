@@ -277,7 +277,3 @@
         document.addEventListener("DOMContentLoaded", () => setTimeout(init, 500));
     }
 })();
-
-        document.addEventListener("DOMContentLoaded", () => setTimeout(init, 500));
-    }
-})();
