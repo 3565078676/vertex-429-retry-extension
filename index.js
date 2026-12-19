@@ -1,6 +1,10 @@
 // ================================
 // Vertex 429 Auto Retry — 自定义版 429 自动重试扩展 v1.1
 //
+// v1.2 修复：ERROR_PATTERN 正则扩大覆盖范围，兼容 "Resource exhausted"(空格)、
+// "status 429"(纯文本)等非 JSON 格式的报错文本，不再只认 RESOURCE_EXHAUSTED(下划线)
+// 和 "code":429 这种严格 JSON 写法。
+//
 // v1.1 修复：TauriTavern 在开启流式传输时，后端经常先返回 HTTP 200
 // (Content-Type: text/event-stream)，再把上游 Vertex AI 的 429 限流错误
 // 包在 SSE 数据流内容里发回来，最后由前端的 tryParseStreamingError 解析
@@ -27,7 +31,7 @@
         urlFilter: "", // 空字符串 = 不过滤，拦截所有 POST 请求；可填正则片段，比如 "chat-completions/generate"
     };
     const PEEK_BYTE_LIMIT = 8192; // 探测响应体/流内容时最多读取的字节数，避免整段缓冲
-    const ERROR_PATTERN = /"code"\s*:\s*429|RESOURCE_EXHAUSTED|"status"\s*:\s*"RESOURCE_EXHAUSTED"|429\s*Too\s*Many\s*Requests/i;
+    const ERROR_PATTERN = /resource[\s_]*exhausted|"code"\s*:\s*429|"status"\s*:\s*"RESOURCE_EXHAUSTED"|status[^a-zA-Z0-9]{0,4}429|429[^a-zA-Z0-9]{0,4}(too\s*many\s*requests|exhausted)|rate[\s_-]*limit|quota[\s_-]*exceeded/i;
 
     function loadSettings() {
         try {
@@ -246,8 +250,9 @@
                 </label>
                 <button id="v429_save" class="menu_button" style="margin-top:8px;">保存设置</button>
                 <div style="font-size:11px;opacity:0.7;margin-top:6px;">
-                    v1.1：除了外层 HTTP 429，还会探测响应体/SSE 流前 8KB 内容里是否包含
-                    RESOURCE_EXHAUSTED / "code":429 等限流特征，命中同样触发重试。
+                    v1.2：探测响应体/SSE 流前 8KB 内容，宽松匹配 "Resource exhausted"、
+                    "status 429"、RESOURCE_EXHAUSTED、"code":429、rate limit、quota exceeded 等
+                    多种措辞的限流特征，命中同样触发重试。
                 </div>
             </div>
         `;
@@ -268,7 +273,7 @@
 
     function init() {
         buildSettingsPanel();
-        console.log("[vertex429retry] 扩展已加载(v1.1，含流内容探测)，当前设置：", settings);
+        console.log("[vertex429retry] 扩展已加载(v1.2，含流内容探测+宽松报错匹配)，当前设置：", settings);
     }
 
     if (document.readyState === "complete" || document.readyState === "interactive") {
